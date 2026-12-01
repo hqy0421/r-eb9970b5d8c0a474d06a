@@ -175,6 +175,9 @@ func (p *Pool) ClampLease(requested int64) int64 {
 }
 
 type Snapshot struct {
+	// Version is 1 for a legacy occupancy snapshot shell. It is omitted when
+	// zero so existing whole-state snapshots and tests keep their shape.
+	Version    int               `json:"version,omitempty"`
 	Generation uint64            `json:"generation"`
 	Used       map[string]string `json:"used"`
 	Cursors    map[string]string `json:"cursors"`
@@ -187,13 +190,20 @@ type Manager struct {
 	ordered    []*Pool
 	used       map[string]string
 	cursors    map[string]string
+	// claims is the v2 occupancy record for every resource that has been
+	// touched (occupied or released). claimGen is the per-resource committed
+	// generation used to order a v2 record against a legacy v1 entry.
+	claims    map[string]ClaimV2
+	claimGen  map[string]uint64
+	cursorGen map[string]uint64
+	watermark uint64
 }
 
 func NewManager(cfg Config) (*Manager, error) {
 	if cfg.Generation == 0 {
 		cfg.Generation = 1
 	}
-	m := &Manager{generation: cfg.Generation, pools: map[string]*Pool{}, used: map[string]string{}, cursors: map[string]string{}}
+	m := &Manager{generation: cfg.Generation, pools: map[string]*Pool{}, used: map[string]string{}, cursors: map[string]string{}, claims: map[string]ClaimV2{}, claimGen: map[string]uint64{}, cursorGen: map[string]uint64{}}
 	for _, raw := range cfg.Pools {
 		p, err := compilePool(raw)
 		if err != nil {
@@ -357,6 +367,7 @@ func (m *Manager) nextAddressLocked(p *Pool, identity string) (string, error) {
 		_, used := m.used[p.ID+"|"+resource]
 		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
 			m.cursors[p.ID] = resource
+			m.cursorGen[p.ID]++
 			return resource, nil
 		}
 		current = current.Next()
@@ -401,6 +412,7 @@ func (m *Manager) nextPrefixLocked(p *Pool, identity string) (string, error) {
 		_, used := m.used[p.ID+"|"+resource]
 		if !excluded && !used && !m.isReservedForOther(p, identity, resource) {
 			m.cursors[p.ID] = resource
+			m.cursorGen[p.ID]++
 			return resource, nil
 		}
 		current = addPrefix(current, p.DelegatedBits)
@@ -422,18 +434,38 @@ func (m *Manager) Claim(poolID, resource, leaseID string) error {
 	if err != nil {
 		return err
 	}
-	key := poolID + "|" + resource
+	key := ClaimKey(poolID, resource)
 	if owner, used := m.used[key]; used && owner != leaseID {
 		return fmt.Errorf("pools: resource %s already belongs to %s", resource, owner)
 	}
 	m.used[key] = leaseID
+	m.recordClaimLocked(p, key, leaseID)
 	return nil
+}
+
+// recordClaimLocked writes the v2 occupancy record for a newly claimed
+// resource. It always advances the per-resource generation so a v2 claim is
+// strictly newer than any legacy v1 entry, which has implicit generation 0.
+func (m *Manager) recordClaimLocked(p *Pool, key, leaseID string) {
+	resourceType, err := resourceTypeFor(p.Family)
+	if err != nil {
+		return
+	}
+	m.claimGen[key]++
+	m.claims[key] = ClaimV2{LeaseID: leaseID, Generation: m.claimGen[key], ResourceType: resourceType, PoolDigest: definitionDigest(p)}
 }
 
 func (m *Manager) Release(poolID, resource, leaseID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := poolID + "|" + resource
+	p, ok := m.pools[poolID]
+	var resourceType ResourceType
+	var digest string
+	if ok {
+		resourceType, _ = resourceTypeFor(p.Family)
+		digest = definitionDigest(p)
+	}
+	key := ClaimKey(poolID, resource)
 	owner, used := m.used[key]
 	if !used {
 		return nil
@@ -442,21 +474,30 @@ func (m *Manager) Release(poolID, resource, leaseID string) error {
 		return fmt.Errorf("pools: resource %s belongs to %s, not %s", resource, owner, leaseID)
 	}
 	delete(m.used, key)
+	// A release leaves a tombstone at a higher generation. A backfill cannot
+	// resurrect the v1 claim, and a later read merge hides the resource.
+	m.claimGen[key]++
+	m.claims[key] = ClaimV2{Generation: m.claimGen[key], ResourceType: resourceType, PoolDigest: digest, Released: true}
 	return nil
 }
 
 func (m *Manager) Transfer(poolID, resource, fromLeaseID, toLeaseID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := poolID + "|" + resource
-	owner, ok := m.used[key]
+	p, ok := m.pools[poolID]
 	if !ok {
+		return fmt.Errorf("pools: unknown pool %s", poolID)
+	}
+	key := ClaimKey(poolID, resource)
+	owner, used := m.used[key]
+	if !used {
 		return fmt.Errorf("pools: resource %s is not claimed", resource)
 	}
 	if owner != fromLeaseID {
 		return fmt.Errorf("pools: resource %s belongs to %s, not %s", resource, owner, fromLeaseID)
 	}
 	m.used[key] = toLeaseID
+	m.recordClaimLocked(p, key, toLeaseID)
 	return nil
 }
 
@@ -478,6 +519,165 @@ func (m *Manager) Snapshot() Snapshot {
 		s.Cursors[k] = v
 	}
 	return s
+}
+
+// SnapshotV2 exports the live occupancy as a v2 snapshot. The returned
+// snapshot carries the pool definitions, resource types, per-resource claim
+// generations, cursor generations, and the current backfill watermark.
+func (m *Manager) SnapshotV2() SnapshotV2 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.snapshotV2Locked()
+}
+
+func (m *Manager) snapshotV2Locked() SnapshotV2 {
+	s := SnapshotsV2(m.generation, m.ordered, m.claims, m.cursors, m.cursorGen, m.watermark)
+	return s
+}
+
+// SnapshotV2For builds a v2 snapshot for a specific backfill watermark from the
+// live manager state, without mutating it.
+func (m *Manager) SnapshotV2For(watermark uint64) SnapshotV2 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return SnapshotV2{
+		Version:          OccupancyVersion,
+		ConfigGeneration: m.generation,
+		Definitions:      definitionsFor(m.ordered),
+		Claims:           cloneClaims(m.claims),
+		Cursors:          m.cursorStatesLocked(),
+		Watermark:        watermark,
+	}
+}
+
+func (m *Manager) cursorStatesLocked() map[string]CursorState {
+	out := map[string]CursorState{}
+	for pool, value := range m.cursors {
+		out[pool] = CursorState{Value: value, Generation: m.cursorGen[pool]}
+	}
+	return out
+}
+
+// RestoreV2 replaces the live occupancy with a v2 snapshot. It validates the
+// config generation, every pool definition digest, and every claim before
+// mutating any state. Legacy v1 claims must be merged in by the caller (see
+// MergeV1V2) or copied with BackfillBatch before this is used as the sole
+// source of truth.
+func (m *Manager) RestoreV2(s SnapshotV2) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s.ConfigGeneration != m.generation {
+		return fmt.Errorf("pools: occupancy snapshot generation %d does not match config generation %d", s.ConfigGeneration, m.generation)
+	}
+	for _, p := range m.ordered {
+		definition, ok := s.Definitions[p.ID]
+		if !ok {
+			return fmt.Errorf("pools: occupancy snapshot is missing definition for pool %s", p.ID)
+		}
+		want, err := p.Definition()
+		if err != nil {
+			return err
+		}
+		if definition.Digest != want.Digest {
+			return fmt.Errorf("pools: pool %s definition changed since the snapshot was taken", p.ID)
+		}
+	}
+	used := map[string]string{}
+	claims := map[string]ClaimV2{}
+	claimGen := map[string]uint64{}
+	for key, claim := range s.Claims {
+		claims[key] = claim
+		claimGen[key] = claim.Generation
+		if claim.Released {
+			continue
+		}
+		used[key] = claim.LeaseID
+	}
+	cursors := map[string]string{}
+	cursorGen := map[string]uint64{}
+	for pool, cursor := range s.Cursors {
+		cursors[pool] = cursor.Value
+		cursorGen[pool] = cursor.Generation
+	}
+	m.used = used
+	m.claims = claims
+	m.claimGen = claimGen
+	m.cursors = cursors
+	m.cursorGen = cursorGen
+	m.watermark = s.Watermark
+	return nil
+}
+
+// BackfillWatermark returns the current backfill watermark.
+func (m *Manager) BackfillWatermark() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.watermark
+}
+
+// ApplyBackfill advances the manager to a backfilled v2 snapshot. Claims that
+// the manager already holds at a generation >= the incoming record are kept,
+// which preserves a concurrent release or renewal that happened while the
+// batch was being prepared. The watermark only moves forward.
+func (m *Manager) ApplyBackfill(s SnapshotV2) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s.ConfigGeneration != m.generation {
+		return fmt.Errorf("pools: backfill generation %d does not match config generation %d", s.ConfigGeneration, m.generation)
+	}
+	for key, incoming := range s.Claims {
+		current, ok := m.claims[key]
+		if ok && current.Generation > incoming.Generation {
+			continue
+		}
+		m.claims[key] = incoming
+		if incoming.Generation > m.claimGen[key] {
+			m.claimGen[key] = incoming.Generation
+		}
+		if incoming.Released {
+			delete(m.used, key)
+		} else {
+			m.used[key] = incoming.LeaseID
+		}
+	}
+	for pool, cursor := range s.Cursors {
+		if cursor.Generation >= m.cursorGen[pool] {
+			m.cursors[pool] = cursor.Value
+			m.cursorGen[pool] = cursor.Generation
+		}
+	}
+	if s.Watermark > m.watermark {
+		m.watermark = s.Watermark
+	}
+	return nil
+}
+
+// CheckDefinitions verifies that every live claim was taken under the current
+// definition of its pool. It is used before the final switch.
+func (m *Manager) CheckDefinitions() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for key, claim := range m.claims {
+		poolID, _, ok := SplitClaimKey(key)
+		if !ok {
+			return fmt.Errorf("pools: malformed claim key %q", key)
+		}
+		p, ok := m.pools[poolID]
+		if !ok {
+			return fmt.Errorf("pools: claim %q references unknown pool %q", key, poolID)
+		}
+		want := definitionDigest(p)
+		if claim.PoolDigest != want {
+			return fmt.Errorf("pools: claim %q was taken under a different definition of pool %q", key, poolID)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) Restore(s Snapshot) error {

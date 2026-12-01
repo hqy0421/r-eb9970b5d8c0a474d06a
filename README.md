@@ -44,6 +44,40 @@ go run ./cmd/leasecanvas inspect -journal var/migrated.lcj
 
 The destination must not already exist, which prevents an accidental second migration from duplicating live bindings.
 
+## Pool occupancy snapshots (v1 → v2)
+
+Pool occupancy snapshots are versioned. The legacy **v1** file is a
+`"pool|resource" → lease-id` map plus a cursor per pool; it cannot say which
+pool definition a claim was taken under, whether the resource is an address or
+a delegated prefix, or which of two records for one resource is newer. **v2**
+adds a definition digest per pool, a resource type, a per-resource claim
+generation and per-pool cursor generation, and a backfill watermark.
+
+During the migration window only new claims are written to v2. Reads merge the
+frozen v1 file with the live v2 overlay, and for the same resource the
+committed v2 generation wins — so a v1 entry can never shadow a newer v2 claim,
+release, or renewal. Releases are kept as higher-generation tombstones so a
+backfill cannot resurrect them.
+
+The backfill copies v1 claims into v2 in batches. Each batch writes the copied
+claims **and** the new watermark to one atomically renamed file, then reads it
+back before applying it to the live manager, so a failed batch leaves the prior
+watermark intact and a retry never re-occupies a resource it already copied.
+
+```bash
+# Freeze the current journal occupancy as the v1 source (also the rollback copy).
+go run ./cmd/leasecanvas seal-v1 -config config/example.json -output var/occupancy-v1.lcs
+# Copy one batch of legacy claims into the durable v2 store.
+go run ./cmd/leasecanvas backfill -config config/example.json -v1 var/occupancy-v1.lcs -v2 var/occupancy-v2.lco -batch 256
+# Repeat until "complete": true, then seal the switch.
+go run ./cmd/leasecanvas finalize -config config/example.json -v1 var/occupancy-v1.lcs -v2 var/occupancy-v2.lco
+go run ./cmd/leasecanvas occupancy -v2 var/occupancy-v2.lco
+```
+
+`finalize` refuses while the watermark is behind the v1 claim count or while a
+live claim was taken under a changed pool definition. The v1 file stays
+readable after the switch, so the final step can still be rolled back.
+
 ## Production packages
 
 - `internal/wire`: bounded binary codec, identities, relay hops, CRC.

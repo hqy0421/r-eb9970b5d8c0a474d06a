@@ -5,12 +5,32 @@ import (
 	"time"
 
 	"leasecanvas/internal/journal"
+	"leasecanvas/internal/pools"
 )
 
 func (s *Service) Snapshot() journal.Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return journal.Snapshot{Version: 2, CreatedAt: s.clock.Now(), LastSequence: s.log.NextSequence() - 1, Leases: s.leases.Snapshot(), Pools: s.pools.Snapshot()}
+}
+
+// OccupancySnapshot returns the v2 pool occupancy snapshot for the live
+// manager, including pool definition summaries, resource types, and cursor
+// generations.
+func (s *Service) OccupancySnapshot() pools.SnapshotV2 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pools.SnapshotV2()
+}
+
+// EffectiveOccupancy merges a frozen v1 occupancy snapshot with the live v2
+// overlay. Reads use this during the migration window so legacy claims and
+// new claims are both visible, and a v2 release or renewal supersedes the v1
+// entry for the same resource.
+func (s *Service) EffectiveOccupancy(v1 pools.Snapshot) (pools.Snapshot, []pools.MergeConflict, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return pools.MergeV1V2(v1, s.pools.SnapshotV2())
 }
 func (s *Service) SaveSnapshot(path string) (journal.Verification, error) {
 	snapshot := s.Snapshot()

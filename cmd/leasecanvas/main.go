@@ -43,6 +43,14 @@ func run(args []string, out, errOut io.Writer) error {
 		return state(args[1:], out, errOut)
 	case "migrate-v1":
 		return migrateV1(args[1:], out, errOut)
+	case "backfill":
+		return backfill(args[1:], out, errOut)
+	case "seal-v1":
+		return seal(args[1:], out, errOut)
+	case "finalize":
+		return finalize(args[1:], out, errOut)
+	case "occupancy":
+		return occupancy(args[1:], out, errOut)
 	case "demo":
 		return demo(args[1:], out, errOut)
 	case "fault-demo":
@@ -55,7 +63,7 @@ func run(args []string, out, errOut io.Writer) error {
 }
 
 func usage(w io.Writer) error {
-	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|demo|fault-demo")
+	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|seal-v1|backfill|finalize|occupancy|demo|fault-demo")
 	return nil
 }
 
@@ -259,6 +267,121 @@ func migrateV1(args []string, out, errOut io.Writer) error {
 		migrated++
 	}
 	return writeJSON(out, map[string]any{"input": *input, "output": *output, "migrated": migrated})
+}
+
+// sealV1 writes a frozen v1 pool snapshot from the journal's occupying leases
+// and the configured pool generation. It is the source the v2 backfill copies
+// from, and it stays readable for rollback until the final switch.
+func sealV1(cfg server.Config, svc *server.Service, path string) (journal.Snapshot, error) {
+	now := time.Now().UTC()
+	snapshot := journal.Snapshot{Version: 2, CreatedAt: now, LastSequence: 0, Leases: svc.Store().Snapshot()}
+	snapshot.Pools = pools.Snapshot{Generation: cfg.Pools.Generation, Used: map[string]string{}, Cursors: map[string]string{}}
+	for _, l := range snapshot.Leases.Leases {
+		if l.Occupies(now) {
+			snapshot.Pools.Used[l.PoolID+"|"+l.Resource] = l.ID
+		}
+	}
+	if err := journal.WriteSnapshot(path, snapshot); err != nil {
+		return journal.Snapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func seal(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("seal-v1", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	config := fs.String("config", "config/example.json", "server configuration")
+	path := fs.String("output", "var/occupancy-v1.lcs", "frozen v1 occupancy snapshot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := server.LoadConfig(*config)
+	if err != nil {
+		return err
+	}
+	svc, _, err := server.Open(cfg, server.RealClock{}, io.Discard)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+	snapshot, err := sealV1(cfg, svc, *path)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, map[string]any{"output": *path, "generation": snapshot.Pools.Generation, "claims": len(snapshot.Pools.Used)})
+}
+
+func backfill(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("backfill", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	config := fs.String("config", "config/example.json", "server configuration")
+	v1Path := fs.String("v1", "var/occupancy-v1.lcs", "frozen v1 occupancy snapshot")
+	v2Path := fs.String("v2", "var/occupancy-v2.lco", "durable v2 occupancy snapshot")
+	batch := fs.Int("batch", 256, "claims per batch")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := server.LoadConfig(*config)
+	if err != nil {
+		return err
+	}
+	svc, _, err := server.Open(cfg, server.RealClock{}, io.Discard)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+	v1, err := journal.ReadSnapshot(*v1Path)
+	if err != nil {
+		return err
+	}
+	state, err := svc.BackfillStep(*v2Path, v1.Pools, *batch)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, state)
+}
+
+func finalize(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("finalize", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	config := fs.String("config", "config/example.json", "server configuration")
+	v1Path := fs.String("v1", "var/occupancy-v1.lcs", "frozen v1 occupancy snapshot")
+	v2Path := fs.String("v2", "var/occupancy-v2.lco", "durable v2 occupancy snapshot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := server.LoadConfig(*config)
+	if err != nil {
+		return err
+	}
+	svc, _, err := server.Open(cfg, server.RealClock{}, io.Discard)
+	if err != nil {
+		return err
+	}
+	defer svc.Close()
+	v1, err := journal.ReadSnapshot(*v1Path)
+	if err != nil {
+		return err
+	}
+	state, err := svc.FinalizeOccupancy(*v2Path, v1.Pools)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, state)
+}
+
+func occupancy(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("occupancy", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	v2Path := fs.String("v2", "var/occupancy-v2.lco", "durable v2 occupancy snapshot")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	snapshot, err := journal.ReadOccupancySnapshot(*v2Path)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, snapshot)
 }
 
 func demoConfig(root string) server.Config {

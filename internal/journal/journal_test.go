@@ -127,3 +127,39 @@ func TestLegacyReader(t *testing.T) {
 		t.Fatalf("rows=%v err=%v", rows, err)
 	}
 }
+
+func TestOccupancySnapshotRoundTrip(t *testing.T) {
+	at := time.Unix(1000, 0).UTC()
+	def := pools.PoolDefinition{PoolID: "p", Family: pools.IPv4, ResourceType: pools.ResourceAddress, Digest: "abc"}
+	snapshot := pools.NewSnapshotV2(1, []pools.PoolDefinition{def})
+	snapshot.Claims["p|10.0.0.1"] = pools.ClaimV2{LeaseID: "a", Generation: 3, ResourceType: pools.ResourceAddress, PoolDigest: "abc"}
+	snapshot.Cursors["p"] = pools.CursorState{Value: "10.0.0.1", Generation: 2}
+	snapshot.Watermark = 7
+	path := filepath.Join(t.TempDir(), "occ.lco")
+	if err := WriteOccupancySnapshot(path, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadOccupancySnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Watermark != 7 || got.Claims["p|10.0.0.1"].Generation != 3 || got.Cursors["p"].Generation != 2 {
+		t.Fatalf("got %#v", got)
+	}
+	_ = at
+}
+
+func TestOccupancySnapshotRejectsCorruption(t *testing.T) {
+	def := pools.PoolDefinition{PoolID: "p", Family: pools.IPv4, ResourceType: pools.ResourceAddress, Digest: "abc"}
+	snapshot := pools.NewSnapshotV2(1, []pools.PoolDefinition{def})
+	path := filepath.Join(t.TempDir(), "occ.lco")
+	if err := WriteOccupancySnapshot(path, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	b[len(b)-1] ^= 0xff
+	_ = os.WriteFile(path, b, 0o600)
+	if _, err := ReadOccupancySnapshot(path); err == nil {
+		t.Fatal("expected checksum failure")
+	}
+}
